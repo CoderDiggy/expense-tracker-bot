@@ -1,0 +1,109 @@
+import re
+from datetime import datetime, timezone, timedelta
+
+SGT = timezone(timedelta(hours=8))
+
+DEFAULT_CATEGORIES = ["Food", "Transport", "Groceries", "Bills", "Shopping", "Other"]
+
+# Bank alert patterns (amount + merchant)
+ALERT_PATTERNS = [
+    # OCBC / generic card: "SGD 12.50 at STARBUCKS" or "SGD12.50 spent at FAIRPRICE"
+    re.compile(
+        r"(?:SGD|S\$)\s*([0-9,]+\.\d{2})\s+(?:was\s+spent\s+|spent\s+|charged\s+)?(?:at|to)\s+([A-Za-z0-9 &'\-\./\*]+?)(?:\s+on|\s+via|\.|,|\n|$)",
+        re.IGNORECASE,
+    ),
+    # PayNow / MariBank transfer out: "transferred SGD 8.50 to CAI FAN STALL"
+    re.compile(
+        r"(?:transferred|sent|paid)\s+(?:SGD|S\$)\s*([0-9,]+\.\d{2})\s+to\s+([A-Za-z0-9 &'\-\./\*]+?)(?:\s+on|\s+via|\.|,|\n|$)",
+        re.IGNORECASE,
+    ),
+]
+
+
+def now_sgt_str() -> str:
+    return datetime.now(SGT).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def now_sgt_date() -> str:
+    return datetime.now(SGT).strftime("%Y-%m-%d")
+
+
+def match_category(merchant: str, merchant_map: dict[str, str]) -> tuple[str, bool]:
+    m_lower = merchant.lower()
+    for kw, cat in merchant_map.items():
+        if kw and kw.lower() in m_lower:
+            return cat, False
+    return "Uncategorized", True
+
+
+def parse_email_alert(body: str, merchant_map: dict[str, str]) -> dict:
+    clean_body = " ".join(body.split())
+    amount = None
+    merchant = None
+
+    for pattern in ALERT_PATTERNS:
+        m = pattern.search(clean_body)
+        if m:
+            amount = float(m.group(1).replace(",", ""))
+            merchant = m.group(2).strip(" .,-*")
+            break
+
+    if amount is None:
+        # Fallback: grab first SGD amount if merchant structure is unfamiliar
+        amt_match = re.search(r"(?:SGD|S\$)\s*([0-9,]+\.\d{2})", clean_body, re.IGNORECASE)
+        if not amt_match:
+            raise ValueError("Could not extract SGD amount from alert body.")
+        amount = float(amt_match.group(1).replace(",", ""))
+        merchant = "UNKNOWN_MERCHANT"
+
+    category, needs_review = match_category(merchant, merchant_map)
+    if merchant == "UNKNOWN_MERCHANT":
+        needs_review = True
+
+    return {
+        "date": now_sgt_date(),
+        "timestamp": now_sgt_str(),
+        "merchant": merchant,
+        "amount": round(amount, 2),
+        "currency": "SGD",
+        "category": category,
+        "needs_review": needs_review,
+    }
+
+
+def parse_telegram_text(text: str, merchant_map: dict[str, str]) -> dict:
+    """
+    Parses quick text like:
+      - '8.50 cai fan'
+      - '8.50 at cai fan'
+      - '12.00 kopi o kosong #Food'
+    """
+    raw = text.strip()
+    explicit_cat = None
+
+    cat_tag = re.search(r"#([A-Za-z]+)", raw)
+    if cat_tag:
+        explicit_cat = cat_tag.group(1).capitalize()
+        raw = raw.replace(cat_tag.group(0), "").strip()
+
+    m = re.match(r"^(?:SGD|S\$|\$)?\s*([0-9]+(?:\.[0-9]{1,2})?)\s+(?:at\s+)?(.+)$", raw, re.IGNORECASE)
+    if not m:
+        raise ValueError("Format: <amount> <merchant> (e.g. 8.50 cai fan)")
+
+    amount = round(float(m.group(1)), 2)
+    merchant = m.group(2).strip()
+
+    if explicit_cat:
+        category, needs_review = explicit_cat, False
+    else:
+        category, needs_review = match_category(merchant, merchant_map)
+
+    return {
+        "date": now_sgt_date(),
+        "timestamp": now_sgt_str(),
+        "merchant": merchant,
+        "amount": amount,
+        "currency": "SGD",
+        "category": category,
+        "needs_review": needs_review,
+    }

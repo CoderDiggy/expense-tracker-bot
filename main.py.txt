@@ -1,0 +1,238 @@
+import hashlib
+import json
+import os
+from datetime import datetime
+from typing import Optional
+
+import gspread
+import httpx
+from fastapi import FastAPI, Header, HTTPException, Request
+from google.oauth2.service_account import Credentials
+from pydantic import BaseModel
+
+from parser import DEFAULT_CATEGORIES, now_sgt_str, parse_email_alert, parse_telegram_text
+
+app = FastAPI()
+
+INGEST_API_KEY = os.environ["INGEST_API_KEY"]
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+TELEGRAM_SECRET_TOKEN = os.environ["TELEGRAM_SECRET_TOKEN"]
+ALLOWED_USER_ID = int(os.environ["ALLOWED_USER_ID"])
+SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
+SERVICE_ACCOUNT_INFO = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+
+SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+
+
+def get_sheets():
+    creds = Credentials.from_service_account_info(SERVICE_ACCOUNT_INFO, scopes=SCOPES)
+    client = gspread.authorize(creds)
+    book = client.open_by_key(SPREADSHEET_ID)
+    return book.worksheet("Transactions"), book.worksheet("Merchants")
+
+
+def load_merchant_map(merchants_ws) -> dict[str, str]:
+    rows = merchants_ws.get_all_records()
+    return {
+        str(r["keyword"]).strip().lower(): str(r["category"]).strip()
+        for r in rows
+        if r.get("keyword") and r.get("category")
+    }
+
+
+def compute_tx_hash(date_str: str, amount: float, merchant: str) -> str:
+    raw = f"{date_str}|{amount:.2f}|{merchant.strip().lower()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def hash_exists(tx_ws, tx_hash: str) -> bool:
+    existing_hashes = tx_ws.col_values(1)  # Column A: tx_hash
+    return tx_hash in existing_hashes
+
+
+async def send_telegram_message(chat_id: int, text: str, reply_markup: Optional[dict] = None):
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    async with httpx.AsyncClient(timeout=10) as client:
+        await client.post(url, json=payload)
+
+
+async def answer_callback(callback_id: str, text: str):
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery"
+    async with httpx.AsyncClient(timeout=10) as client:
+        await client.post(url, json={"callback_query_id": callback_id, "text": text})
+
+
+def build_category_keyboard(tx_hash: str) -> dict:
+    buttons = [
+        {"text": cat, "callback_data": f"cat|{tx_hash}|{cat}"}
+        for cat in DEFAULT_CATEGORIES
+    ]
+    rows = [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
+    return {"inline_keyboard": rows}
+
+
+class IngestPayload(BaseModel):
+    source: str
+    body: str
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+@app.post("/ingest")
+async def ingest(
+    payload: IngestPayload,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    if x_api_key != INGEST_API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    tx_ws, merchants_ws = get_sheets()
+    merchant_map = load_merchant_map(merchants_ws)
+
+    try:
+        if payload.source == "ios_shortcut":
+            parsed = parse_telegram_text(payload.body, merchant_map)
+        else:
+            parsed = parse_email_alert(payload.body, merchant_map)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+    tx_hash = compute_tx_hash(parsed["date"], parsed["amount"], parsed["merchant"])
+    if hash_exists(tx_ws, tx_hash):
+        return {"status": "duplicate_skipped", "tx_hash": tx_hash}
+
+    status = "pending_review" if parsed["needs_review"] else "confirmed"
+    row = [
+        tx_hash,
+        parsed["timestamp"],
+        payload.source,
+        parsed["merchant"],
+        parsed["amount"],
+        parsed["currency"],
+        parsed["category"],
+        status,
+    ]
+    tx_ws.append_row(row, value_input_option="USER_ENTERED")
+
+    if parsed["needs_review"]:
+        msg = (
+            f"New expense needs category:\n"
+            f"Merchant: {parsed['merchant']}\n"
+            f"Amount: {parsed['currency']} {parsed['amount']:.2f}\n"
+            f"Source: {payload.source}"
+        )
+        await send_telegram_message(
+            ALLOWED_USER_ID, msg, reply_markup=build_category_keyboard(tx_hash)
+        )
+
+    return {"status": status, "tx_hash": tx_hash, "category": parsed["category"]}
+
+
+@app.post("/telegram")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: Optional[str] = Header(default=None),
+):
+    if x_telegram_bot_api_secret_token != TELEGRAM_SECRET_TOKEN:
+        raise HTTPException(status_code=403, detail="Invalid secret token")
+
+    update = await request.json()
+
+    # 1. Handle inline category button tap
+    if "callback_query" in update:
+        cb = update["callback_query"]
+        if cb.get("from", {}).get("id") != ALLOWED_USER_ID:
+            raise HTTPException(status_code=403, detail="Unauthorized user")
+
+        data = cb.get("data", "")
+        if data.startswith("cat|"):
+            _, tx_hash, chosen_cat = data.split("|", 2)
+            tx_ws, merchants_ws = get_sheets()
+            cell = tx_ws.find(tx_hash, in_column=1)
+            if cell:
+                merchant_name = tx_ws.cell(cell.row, 4).value
+                tx_ws.update_cell(cell.row, 7, chosen_cat)     # Col G: category
+                tx_ws.update_cell(cell.row, 8, "confirmed")    # Col H: status
+
+                if merchant_name and merchant_name != "UNKNOWN_MERCHANT":
+                    merchant_map = load_merchant_map(merchants_ws)
+                    kw = merchant_name.lower()
+                    if kw not in merchant_map:
+                        merchants_ws.append_row([kw, chosen_cat])
+
+                await answer_callback(cb["id"], f"Saved as {chosen_cat}")
+                await send_telegram_message(
+                    ALLOWED_USER_ID,
+                    f"Confirmed: {merchant_name} -> {chosen_cat}",
+                )
+        return {"ok": True}
+
+    # 2. Handle text messages
+    message = update.get("message")
+    if not message:
+        return {"ok": True}
+
+    if message.get("from", {}).get("id") != ALLOWED_USER_ID:
+        raise HTTPException(status_code=403, detail="Unauthorized user")
+
+    text = message.get("text", "").strip()
+    if not text:
+        return {"ok": True}
+
+    tx_ws, merchants_ws = get_sheets()
+
+    if text.startswith("/summary"):
+        records = tx_ws.get_all_records()
+        ym = datetime.now().strftime("%Y-%m")
+        total = sum(
+            float(r["amount"])
+            for r in records
+            if str(r.get("timestamp", "")).startswith(ym)
+        )
+        await send_telegram_message(
+            ALLOWED_USER_ID, f"Total spend for {ym}: SGD {total:.2f}"
+        )
+        return {"ok": True}
+
+    merchant_map = load_merchant_map(merchants_ws)
+    try:
+        parsed = parse_telegram_text(text, merchant_map)
+    except ValueError as e:
+        await send_telegram_message(ALLOWED_USER_ID, str(e))
+        return {"ok": True}
+
+    tx_hash = compute_tx_hash(parsed["timestamp"], parsed["amount"], parsed["merchant"])
+    status = "pending_review" if parsed["needs_review"] else "confirmed"
+    tx_ws.append_row(
+        [
+            tx_hash,
+            now_sgt_str(),
+            "telegram",
+            parsed["merchant"],
+            parsed["amount"],
+            "SGD",
+            parsed["category"],
+            status,
+        ],
+        value_input_option="USER_ENTERED",
+    )
+
+    if parsed["needs_review"]:
+        await send_telegram_message(
+            ALLOWED_USER_ID,
+            f"Logged SGD {parsed['amount']:.2f} at {parsed['merchant']}. Pick category:",
+            reply_markup=build_category_keyboard(tx_hash),
+        )
+    else:
+        await send_telegram_message(
+            ALLOWED_USER_ID,
+            f"Logged SGD {parsed['amount']:.2f} at {parsed['merchant']} [{parsed['category']}]",
+        )
+
+    return {"ok": True}
